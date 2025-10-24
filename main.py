@@ -1,201 +1,201 @@
 import pandas as pd
 import meraki
 import requests
-import bs4 as bs
+from bs4 import BeautifulSoup
 import config
 import sys
 import pathlib
 from PyQt5 import QtCore, QtWidgets, QtWebEngineWidgets
 
+# Load your API key from config.py
 api_key = config.api_key
 
-# Get table from EoL page
+# ============================================================
+# STEP 1: Get the EOL Table from the Cisco Meraki Documentation
+# ============================================================
+
 url = 'https://documentation.meraki.com/General_Administration/Other_Topics/Meraki_End-of-Life_(EOL)_Products_and_Dates'
-dfs = pd.read_html(url)
+response = requests.get(url)
+soup = BeautifulSoup(response.text, 'html.parser')
 
-# Get Links from table
-requested_url = requests.get(url)
-soup = bs.BeautifulSoup(requested_url.text, 'html.parser')
-table = soup.find('table')
+# Find all tables on the page and pick the one that includes 'Product' or 'Model'
+tables = soup.find_all('table')
+eol_df = None
+target_table = None
+for t in tables:
+    if 'Product' in t.text or 'Model' in t.text:
+        eol_df = pd.read_html(str(t))[0]
+        target_table = t
+        break
 
+if eol_df is None:
+    raise Exception("❌ Could not find an EOL product table on the Meraki page.")
+
+# Extract upgrade links from table
 links = []
-for row in table.find_all('tr'):
-  for td in row.find_all('td'):
-    sublinks = []
-    if td.find_all('a'):
-      for a in td.find_all('a'):
-        sublinks.append(str(a))
-      links.append(sublinks)
+for row in target_table.find_all('tr'):
+    row_links = []
+    for a in row.find_all('a', href=True):
+        row_links.append(f"<a href='{a['href']}' target='_blank'>{a.text}</a>")
+    links.append(', '.join(row_links) if row_links else '')
 
-# Add links to dataframe
-eol_df = dfs[0]
-eol_df['Upgrade Path'] = links
+# Pad links list if needed
+while len(links) < len(eol_df):
+    links.append('')
 
-# Pick organizations you want to fetch inventory from
+eol_df['Upgrade Path'] = links[:len(eol_df)]
+eol_df.rename(columns=lambda c: c.strip(), inplace=True)
+
+print(f"✅ Loaded EOL table with {len(eol_df)} rows and columns: {list(eol_df.columns)}")
+
+# ============================================================
+# STEP 2: Fetch Organization and Inventory Information
+# ============================================================
+
 dashboard = meraki.DashboardAPI(api_key)
 orgs = dashboard.organizations.getOrganizations()
-print("Your API Key has access to the following organizations:")
-i = 1
-for org in orgs:
-  print(f"{i} - {org['name']}")
-  i = i+1
+print("\nYour API Key has access to the following organizations:")
+for i, org in enumerate(orgs, start=1):
+    print(f"{i} - {org['name']}")
 
-choice = input("Type the number of the org or orgs (separated by commas) that you wish to obtain lifecycle information for: ")
+choice = input("\nType the number of the org or orgs (separated by commas) that you wish to obtain lifecycle information for: ")
+int_choice = [int(x.strip()) - 1 for x in choice.split(',')]
+org_list = [orgs[i] for i in int_choice]
 
-int_choice = [int(x)-1 for x in choice.split(',')]
-org_map = map(orgs.__getitem__, int_choice)
-org_list = list(org_map)
+# Create inventory list for each org
+inventory_list = [
+    {f"{org['name']} - {org['id']}": dashboard.organizations.getOrganizationInventoryDevices(org['id'], total_pages='all')}
+    for org in org_list
+]
 
-# Create separate lists of inventory for each org
-inventory_list = [{f"{x['name']} - {x['id']}": dashboard.organizations.getOrganizationInventoryDevices(x['id'])} for x in org_list]
+# ============================================================
+# STEP 3: Generate EOL Reports (with normalized model matching)
+# ============================================================
 
 eol_report_list = []
 
-# Generate a new DataFrame for each Inventory List
 for inventory in inventory_list:
-  for key in inventory.keys():
-    inventory_df = pd.DataFrame(inventory[key])
+    for key, inv_data in inventory.items():
+        inventory_df = pd.DataFrame(inv_data)
 
-    # Don't include devices not assigned to any networks, only consider "in use" devices
-    inventory_unassigned_df = inventory_df.loc[inventory_df['networkId'].isna()].copy()
-    inventory_assigned_df = inventory_df.loc[~inventory_df['networkId'].isna()].copy()
+        # Consider only assigned (in-use) devices
+        inventory_df_assigned = inventory_df.loc[~inventory_df['networkId'].isna()].copy()
+        if inventory_df_assigned.empty:
+            print(f"No assigned devices found for {key}")
+            continue
 
-    inventory_assigned_df['lifecycle']=""
+        # Normalize the model strings from inventory
+        inventory_df_assigned['model_norm'] = (
+            inventory_df_assigned['model']
+            .astype(str)
+            .str.upper()
+            .str.replace('-HW', '', regex=False)
+            .str.replace(' ', '', regex=False)
+        )
 
-    inventory_assigned_df['model'].isin(eol_df['Product']).astype(int)
+        # Normalize the Product column from EOL data
+        eol_df['Product_norm'] = (
+            eol_df['Product']
+            .astype(str)
+            .str.upper()
+            .str.replace(' ', '', regex=False)
+            .str.replace('\xa0', '', regex=False)
+        )
 
-    # Split SKUs that had joint announcements
-    pattern = 'MV21|MX64|MX65|MS220-8|series'
-    mask = eol_df['Product'].str.contains(pattern, case=False, na=False)
+        # Count models
+        model_counts = inventory_df_assigned['model_norm'].value_counts()
 
-    new_eol_df = eol_df[mask].copy()
+        # Map by fuzzy/partial match
+        total_units = []
+        for product in eol_df['Product_norm']:
+            matched = [cnt for mdl, cnt in model_counts.items() if product in mdl or mdl in product]
+            total_units.append(sum(matched) if matched else 0)
 
-    # Generate entries for specific submodels to count properly
-    new_eol_df.replace(to_replace='MX64, MX64W', value = 'MX64W', inplace=True)
-    new_eol_df.replace(to_replace='MS220-8', value = 'MS220-8P', inplace=True)
-    new_eol_df.replace(to_replace='MX65', value = 'MX65W', inplace=True)
-    new_eol_df.replace(to_replace='MV21\xa0& MV71', value = 'MV71', inplace=True)
-    new_eol_df.replace('MV21*', 'MV71', regex=True, inplace=True)
+        eol_df['Total Units'] = total_units
+        eol_report = eol_df[eol_df['Total Units'] > 0].sort_values(by="Total Units", ascending=False)
 
-    # Split up MS220 and MS320 switches in their specific submodels for proper counting
-    ms220_mask = new_eol_df['Product'].str.contains('MS220\xa0series', case=False, na=False)
-    ms320_mask = new_eol_df['Product'].str.contains('MS320\xa0series', case=False, na=False)
-    ms220_24_row = new_eol_df[ms220_mask].copy()
-    ms220_24_row["Product"]="MS220-24"
-    ms220_24p_row = new_eol_df[ms220_mask].copy()
-    ms220_24p_row["Product"]="MS220-24P"
-    ms220_48_row = new_eol_df[ms220_mask].copy()
-    ms220_48_row["Product"]="MS220-48"
-    ms220_48lp_row = new_eol_df[ms220_mask].copy()
-    ms220_48lp_row["Product"]="MS220-48LP"
-    ms220_48fp_row = new_eol_df[ms220_mask].copy()
-    ms220_48fp_row["Product"]="MS220-48FP"
-    ms320_24_row = new_eol_df[ms320_mask].copy()
-    ms320_24_row["Product"]="MS320-24"
-    ms320_24p_row = new_eol_df[ms320_mask].copy()
-    ms320_24p_row["Product"]="MS320-24P"
-    ms320_48_row = new_eol_df[ms320_mask].copy()
-    ms320_48_row["Product"]="MS320-48"
-    ms320_48lp_row = new_eol_df[ms320_mask].copy()
-    ms320_48lp_row["Product"]="MS320-48LP"
-    ms320_48fp_row = new_eol_df[ms320_mask].copy()
-    ms320_48fp_row["Product"]="MS320-48FP"
+        if eol_report.empty:
+            print(f"No EOL matches found for organization: {key}")
+            continue
 
-    # Concatenate everything
-    new_eol_df = pd.concat([new_eol_df,ms220_24_row,ms220_24p_row,ms220_48_row,ms220_48lp_row,ms220_48fp_row,ms320_24_row,ms320_24p_row,ms320_48_row,ms320_48lp_row,ms320_48fp_row])
-    new_eol_df = new_eol_df[new_eol_df["Product"].str.contains("series")==False]
-    final_eol_df = pd.DataFrame()
-    final_eol_df = pd.concat([eol_df, new_eol_df])
-    final_eol_df.replace(to_replace='MV21\xa0& MV71', value = 'MV21', inplace=True)
+        eol_report.reset_index(drop=True, inplace=True)
+        eol_report_list.append({"name": key, "report": eol_report})
 
-    final_eol_df['Total Units']=final_eol_df['Product'].map(inventory_assigned_df['model'].value_counts())
-    eol_report = final_eol_df.dropna()
-    eol_report = eol_report.sort_values(by=["Total Units"], ascending=False)
 
-    # Drop index column
-    eol_report = eol_report.reset_index(drop=True)
+# ============================================================
+# STEP 4: Generate HTML Report
+# ============================================================
 
-    # Construct dict of each of the reports
-    eol_report_dict = {"name": key,
-                       "report": eol_report}
-
-    eol_report_list.append(eol_report_dict)
-
-# Define html document variables
-page_title_text='Cisco Meraki Lifecycle Report'
+page_title_text = 'Cisco Meraki Lifecycle Report'
 title_text = 'Cisco Meraki Lifecycle Report'
-text = '''
-This report lists all of your equipment currently in use that has an end of life announcement. They are ordered by the
-total units column, and the Upgrade Path column links you to the EoS announcement with recommendations on upgrade paths.
+intro_text = '''
+This report lists all of your equipment currently in use that has an End-of-Life announcement.
+They are ordered by the Total Units column, and the Upgrade Path column links to the EoS announcement
+with recommended upgrade paths.
 '''
-org_text = eol_report_list[0]['name']
 
-
-# Create header and formatting
-html = f'''
-    <html>
+html = f"""
+<html>
+    <head>
+        <meta charset='UTF-8'>
+        <title>{page_title_text}</title>
         <style>
-        body {{font-family: Inter, Arial, sans-serif; margin: 15px;}}
-        h {{font-family: Inter, Arial, sans-serif; margin: 15px;}}
-        h2 {{font-family: Inter, Arial, sans-serif; margin: 15px;}}
-        table {{border-collapse: collapse; margin: 15px;}}
-        th {{text-align: left; background-color: #04AA6D; color:white; padding: 8px;}}
-        td {{padding: 8px;}}
-        tr:nth-child(even) {{background-color: #dedcdc;}}
-        tr:hover {{background-color: 04AA6D;}}
-        p {{margin: 15px;}}
+            body {{ font-family: Arial, sans-serif; margin: 20px; }}
+            table {{ border-collapse: collapse; margin-top: 20px; width: 95%; }}
+            th {{ background-color: #04AA6D; color: white; padding: 8px; text-align: left; }}
+            td {{ padding: 8px; }}
+            tr:nth-child(even) {{ background-color: #f2f2f2; }}
+            h1, h2 {{ color: #333; }}
         </style>
-        <head>
-            <img src='cisco-meraki-logo.png' width="700">
-            <title>{page_title_text}</title>
-        </head>
-        <body>
-            <h1>{title_text}</h1>
-            <p>{text}</p>
-    '''
+    </head>
+    <body>
+        <img src='cisco-meraki-logo.png' width="400"><br>
+        <h1>{title_text}</h1>
+        <p>{intro_text}</p>
+"""
 
-# For each EOL Report, add a section to the HTML document
-for i in range(len(eol_report_list)):
-  add_html = f'''
-            <h2>{eol_report_list[i]['name']}</h2>
-            {eol_report_list[i]['report'].to_html(render_links=True, escape=False, index=False)}
-            '''
-  html = html+add_html
+for report in eol_report_list:
+    html += f"""
+        <h2>{report['name']}</h2>
+        {report['report'].to_html(render_links=True, escape=False, index=False)}
+    """
 
-# Close HTML document and render
-close_html = f'''
-        </body>
-    </html>
-    '''
-html = html+close_html
-# 3. Write the html string as an HTML file
-with open('html_report.html', 'w') as f:
+html += """
+    </body>
+</html>
+"""
+
+with open('html_report.html', 'w', encoding='utf-8') as f:
     f.write(html)
 
-# Function to export HTML document as PDF
-def html_to_pdf(html, pdf):
-  app = QtWidgets.QApplication(sys.argv)
+print("✅ HTML report created: html_report.html")
 
-  page = QtWebEngineWidgets.QWebEnginePage()
+# ============================================================
+# STEP 5: Export to PDF using QtWebEngine
+# ============================================================
 
-  def handle_print_finished(filename, status):
-    print("finished", filename, status)
-    QtWidgets.QApplication.quit()
+def html_to_pdf(html_path, pdf_path):
+    app = QtWidgets.QApplication(sys.argv)
+    page = QtWebEngineWidgets.QWebEnginePage()
 
-  def handle_load_finished(status):
-    if status:
-      page.printToPdf(pdf)
-    else:
-      print("Failed")
-      QtWidgets.QApplication.quit()
+    def on_pdf_finished(filename, status):
+        print(f"✅ PDF export finished: {filename} (status={status})")
+        QtWidgets.QApplication.quit()
 
-  page.pdfPrintingFinished.connect(handle_print_finished)
-  page.loadFinished.connect(handle_load_finished)
-  page.load(QtCore.QUrl.fromLocalFile(html))
-  app.exec_()
+    def on_load_finished(status):
+        if status:
+            page.printToPdf(pdf_path)
+        else:
+            print("❌ Failed to load HTML for PDF export")
+            QtWidgets.QApplication.quit()
 
-# Export HTML as PDF
+    page.pdfPrintingFinished.connect(on_pdf_finished)
+    page.loadFinished.connect(on_load_finished)
+    page.load(QtCore.QUrl.fromLocalFile(html_path))
+    app.exec_()
+
 CURRENT_DIR = str(pathlib.Path().absolute())
-filename = CURRENT_DIR+"/html_report.html"
+html_path = f"{CURRENT_DIR}/html_report.html"
+pdf_path = f"{CURRENT_DIR}/Lifecycle Report.pdf"
 
-html_to_pdf(filename, "Lifecycle Report.pdf")
+html_to_pdf(html_path, pdf_path)
